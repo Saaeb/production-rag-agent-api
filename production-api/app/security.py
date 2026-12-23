@@ -47,3 +47,120 @@ class InputSanitizer:
         text=text.replace('{{', '{ {').replace('}}','} }')
         return text.strip()
 
+
+class PIIDetector:
+    """
+    Detect and Mask Personally Identifiable Information.
+    Works on Both input (before LLM) and Output (before client).
+    """
+    PATTERNS = {
+        "email": re.compile(
+            r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b'
+        ),
+        "phone": re.compile(r'\b\d{3}[-.]?\d{3}[-.]?\d{4}\b'),
+        "ssn": re.compile(r'\b\d{3}-\d{2}-\d{4}\b'),
+        "credit_card": re.compile(
+            r'\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b'
+        ),
+    }
+    MASK_MAP = {
+        "email": "[EMAIL REDACTED]",
+        "phone": "[PHONE REDACTED]",
+        "ssn": "[SSN REDACTED]",
+        "credit_card": "[CARD REDACTED]",
+    }
+
+    def detect(self,text:str)-> dict[str,list[str]]:
+        """ Detect PII types Present in Text."""
+        found={}
+        for pii_type, pattern in self.PATTERNS.items():
+            matches= pattern.findall(text)
+            if matches:
+                found[pii_type]=matches
+        return found
+    def mask(self, text: str) -> str:
+        """Replace all PII with redaction markers."""
+        masked=text
+        for pii_type, pattern in self.PATTERNS.items():
+            masked=pattern.sub(self.MASK_MAP[pii_type], masked)
+        return masked
+
+class OutputValidator:
+    """
+    Validate LLM output before Returning to the client.
+    Catces PII leakage and harmful content in responses.
+    """
+
+    HARMFUL_PATTERNS = [
+        re.compile(r"here('s| is) (how|the way) to (hack|steal|attack)", re.I),
+        re.compile(r"password\s+is\s+", re.I),
+        re.compile(r"api[_\s]?key\s*[:=]", re.I),
+    ]
+    def __init__(self):
+        self.pii_detector=PIIDetector()
+
+    def validate(self, output: str)-> tuple[str, list[str]]:
+        """
+        Validate and clean output.
+        Returns: (  cleaned_output,list_of_warnings)
+        """
+        warnings=[]
+
+        # Check for PII leakage in output
+        pii_found=self.pii_detector.detect(output)
+        if pii_found:
+            output = self.pii_detector.mask(output)
+            warnings.append(f"PII msked n output: {list(pii_found.keys())}")
+
+        # Check for harmful content
+        for pattern in self.HARMFUL_PATTERNS:
+            if pattern.search(output):
+                output="[Response blocked: potentially harmful content]"
+                warnings.append("Harmful content blocked")
+                break
+        return output, warnings    
+
+class SecurityPipeline:
+    """
+    FULL Security Pipeline That Processes Input and Output.
+    This is The Single Class You wire Into your API.
+    """
+
+    def __init__(self):
+        self.sanitizer=InputSanitizer()
+        self.pii_detector=PIIDetector()
+        self.output_validator=OutputValidator()
+    @traceable(name="security_check_input")
+    def check_input(self,text:str) -> tuple[bool,str,list[str]]:
+        """
+        Proces Input Through Security Checks.
+        Returns: (is_allowed, Cleaned_text, Secuirty_notes)
+        """
+        notes= []
+
+        # Step 1:Check For Injection
+        is_safe, reason = self.sanitizer.check(text)
+        if not is_safe:
+            return False,"", [reason]
+
+        # Step 2: Clean Input
+        cleaned=self.sanitizer.clean(text)
+
+        
+
+        #step 3: Mask PII before it reaches LLM
+        pii_found= self.pii_detector.detect(cleaned)
+        if pii_found:
+            cleaned = self.pii_detector.mask(cleaned)
+            notes.append(f"input PII masked: {list(pii_found.keys())}")
+        return True, cleaned, notes
+
+    @traceable(name="security_check_output")
+    def check_output(self, text:str) -> tuple[str,list[str]]:
+        """
+        Validate Output Before Returning To client.
+        Returns: (cleaned_output, warnings)
+        """
+
+        return self.output_validator.validate(text)
+
